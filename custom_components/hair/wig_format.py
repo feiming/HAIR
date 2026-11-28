@@ -103,11 +103,24 @@ WIG_FORMAT_MAJOR_EXTRAS = 4
 # what it wrote before, byte for byte. ``rf`` on a signal in a file
 # stamped below /5 is an error, the same floor ``extras`` has.
 WIG_FORMAT_MAJOR_RADIO = 5
+# hair-wig/6 (code matrix): a climate block may carry ``code_matrix`` in
+# place of ``cells`` -- the frame layout written as data, one slot per
+# byte with each slot's value for every setting (code_matrix.py). The
+# parser expands it into the ordinary lattice, so every reader below the
+# parser sees cells as before, and the canonical cells form (and so every
+# hash and fitting) is the expansion's: a code-matrix wig and its
+# expanded twin hash identically.
+#
+# The version follows the content: only a wig written as a code matrix
+# stamps /6. An older reader requires ``cells`` and would refuse the
+# block with a field error; refusing on the version says "update HAIR".
+WIG_FORMAT_MAJOR_CODE_MATRIX = 6
 WIG_FORMAT_V1 = f"{WIG_FORMAT_NAME}/{WIG_FORMAT_MAJOR}"
 WIG_FORMAT_V2 = f"{WIG_FORMAT_NAME}/{WIG_FORMAT_MAJOR_CLIMATE}"
 WIG_FORMAT_V3 = f"{WIG_FORMAT_NAME}/{WIG_FORMAT_MAJOR_RECIPE}"
 WIG_FORMAT_V4 = f"{WIG_FORMAT_NAME}/{WIG_FORMAT_MAJOR_EXTRAS}"
 WIG_FORMAT_V5 = f"{WIG_FORMAT_NAME}/{WIG_FORMAT_MAJOR_RADIO}"
+WIG_FORMAT_V6 = f"{WIG_FORMAT_NAME}/{WIG_FORMAT_MAJOR_CODE_MATRIX}"
 
 # A radio signal's ``rf`` object (hair-wig/5). Modulation is the one the
 # send path knows; a wig naming another is refused rather than sent as
@@ -150,7 +163,7 @@ _KNOWN_TOP = {
 
 _KNOWN_CLIMATE = {
     "min_temp", "max_temp", "precision", "unit", "modes", "fan_modes",
-    "swing_modes", "off", "on", "cells", "extras",
+    "swing_modes", "off", "on", "cells", "extras", "code_matrix",
 }
 _KNOWN_CELL = {"mode", "fan", "swing", "temp", "pronto", "send_count"}
 
@@ -506,6 +519,14 @@ class ClimateMatrix:
     # exactly as it did before the key existed.
     extras: list[ClimateExtra] = field(default_factory=list)
     extra: dict = field(default_factory=dict)
+    # hair-wig/6. The code matrix the cells were expanded from, verbatim,
+    # and the cells hash the expansion produced. The writer emits the
+    # code matrix in place of the cells only while the cells still hash
+    # to that value; once a repair or an edit changes any cell, the
+    # matrix is no longer a true description of them and the cells are
+    # written out in full.
+    code_matrix: dict | None = None
+    code_matrix_hash: str | None = None
 
 
 def cell_key(cell: ClimateCell) -> str:
@@ -659,7 +680,7 @@ def parse_wig(text: str) -> WigParseResult:
         return WigParseResult(None, [
             f'"format" is {fmt!r}, expected "hair-wig/1"'
         ])
-    if int(match.group(1)) > WIG_FORMAT_MAJOR_RADIO:
+    if int(match.group(1)) > WIG_FORMAT_MAJOR_CODE_MATRIX:
         return WigParseResult(None, [
             f"this wig uses {fmt}, which this version of HAIR does not "
             "read yet; update HAIR to import it"
@@ -1078,6 +1099,8 @@ def _parse_climate(
     if not isinstance(raw, dict):
         errors.append('"climate" must be an object when present')
         return None
+    if "code_matrix" in raw:
+        return _parse_code_matrix_climate(raw, errors, major)
     before = len(errors)
 
     min_temp = _num(raw.get("min_temp"))
@@ -1198,6 +1221,80 @@ def _parse_climate(
     )
 
 
+# Keys a code-matrix climate block may carry beside the matrix itself.
+# Everything the lattice keys describe is derived from the matrix.
+_CODE_MATRIX_CLIMATE = {"code_matrix", "unit"}
+
+
+def _parse_code_matrix_climate(
+    raw: dict, errors: list[str], major: int
+) -> ClimateMatrix | None:
+    """A hair-wig/6 climate block: expand its code matrix into cells."""
+    from .code_matrix import expand, parse_code_matrix
+
+    if major < WIG_FORMAT_MAJOR_CODE_MATRIX:
+        errors.append(
+            f"climate.code_matrix: a code matrix needs {WIG_FORMAT_V6}; "
+            f"this file says {WIG_FORMAT_NAME}/{major}"
+        )
+        return None
+    lattice_keys = sorted(
+        k for k in raw if k in _KNOWN_CLIMATE and k not in _CODE_MATRIX_CLIMATE
+    )
+    if lattice_keys:
+        errors.append(
+            "climate: a code matrix describes the whole lattice, so it "
+            f"cannot sit beside {', '.join(lattice_keys)}"
+        )
+        return None
+    unit = raw.get("unit", "C")
+    if unit not in ("C", "F"):
+        errors.append('climate.unit: must be "C" or "F" when present')
+        return None
+    cm = parse_code_matrix(raw["code_matrix"], errors)
+    if cm is None:
+        return None
+    built = expand(cm)
+
+    def _cells(rows: list[dict]) -> list[ClimateCell]:
+        return [
+            ClimateCell(
+                mode=r["mode"], fan=r["fan"], swing=r["swing"],
+                temp=r["temp"], pronto=r["pronto"],
+            )
+            for r in rows
+        ]
+
+    (_, main), *rest = built.lattices
+    matrix = ClimateMatrix(
+        min_temp=built.min_temp,
+        max_temp=built.max_temp,
+        precision=built.precision,
+        unit=unit,
+        modes=built.modes,
+        fan_modes=built.fan_modes,
+        swing_modes=built.swing_modes,
+        off=built.off,
+        cells=_cells(main),
+        extras=[
+            ClimateExtra(axis="preset", key=key, cells=_cells(rows))
+            for key, rows in rest
+        ],
+        extra={k: v for k, v in raw.items() if k not in _KNOWN_CLIMATE},
+        code_matrix=raw["code_matrix"],
+    )
+    matrix.code_matrix_hash = cells_content_hash(matrix)
+    return matrix
+
+
+def writes_code_matrix(matrix: ClimateMatrix) -> bool:
+    """True when ``matrix`` still is exactly what its code matrix builds."""
+    return (
+        matrix.code_matrix is not None
+        and matrix.code_matrix_hash == cells_content_hash(matrix)
+    )
+
+
 def serialize_wig(wig: Wig) -> str:
     """Serialize a wig to file text.
 
@@ -1226,6 +1323,11 @@ def serialize_wig(wig: Wig) -> str:
     # not need.
     if any(is_radio_signal(s) for s in wig.signals):
         fmt = WIG_FORMAT_V5
+    # /6 ONLY WHILE THE CLIMATE BLOCK IS WRITTEN AS A CODE MATRIX. A
+    # matrix whose cells were changed after expansion writes as cells
+    # and stamps what those need.
+    if wig.climate is not None and writes_code_matrix(wig.climate):
+        fmt = WIG_FORMAT_V6
     # No wig reaches disk without an identity (v0.9.5). See
     # ensure_wig_id for why this is here and not at each constructor.
     ensure_wig_id(wig)
@@ -1318,6 +1420,13 @@ def _cell_out(cell: ClimateCell) -> dict:
 
 
 def _climate_out(matrix: ClimateMatrix) -> dict:
+    if writes_code_matrix(matrix):
+        cm_out: dict = {}
+        if matrix.unit == "F":
+            cm_out["unit"] = matrix.unit
+        cm_out["code_matrix"] = matrix.code_matrix
+        cm_out.update(matrix.extra)
+        return cm_out
     out: dict = {
         "min_temp": _json_temp(matrix.min_temp),
         "max_temp": _json_temp(matrix.max_temp),

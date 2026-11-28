@@ -34,7 +34,7 @@ The current version is `hair-wig/3`, and it is what nearly every file declares: 
 
 **Required fields:** `format`, `name`, and a non-empty `signals` list. Each signal requires `alias` and `pronto`. Everything else is optional. One exception: a wig with a `climate` block may have an empty or absent `signals` list -- matrix-only wigs are legal, because the matrix is the payload and flat signals are the optional extras riding alongside it.
 
-**`format`** must be `"hair-wig/3"` for any file written today, or `"hair-wig/4"` for the one case that needs it: a climate block carrying `extras` (see Extra lattices below). The version follows the content, exactly as v2 did for the climate block itself, so a wig that does not use the key pays nothing for its existence. The major version gates parsing: a reader that sees a higher major version than it knows refuses the file and asks the user to update, rather than guessing. Readers below 3 refuse a v3 file with a version message, and that refusal is the point: without it an older reader would compute the previous canonical form, see a mismatch, and report what looks like tampering on a perfectly good file, which is the worst possible thing to tell someone about a file they trust. A reader that knows up to 3 refuses a v4 file for the same reason: it would otherwise hash a matrix without the codes in `extras` and call a good file tampered. The rule runs both ways, so a file stamped `/3` that carries `extras` is refused too (see Extra lattices below). (For what v3 changed and how the superseded majors are handled, see the collapsed section near the bottom.)
+**`format`** must be `"hair-wig/3"` for any file written today, or `"hair-wig/4"` for the one case that needs it: a climate block carrying `extras` (see Extra lattices below), `"hair-wig/5"` for a radio row, or `"hair-wig/6"` for a climate block written as a code matrix (see Code matrix below). The version follows the content, exactly as v2 did for the climate block itself, so a wig that does not use the key pays nothing for its existence. The major version gates parsing: a reader that sees a higher major version than it knows refuses the file and asks the user to update, rather than guessing. Readers below 3 refuse a v3 file with a version message, and that refusal is the point: without it an older reader would compute the previous canonical form, see a mismatch, and report what looks like tampering on a perfectly good file, which is the worst possible thing to tell someone about a file they trust. A reader that knows up to 3 refuses a v4 file for the same reason: it would otherwise hash a matrix without the codes in `extras` and call a good file tampered. The rule runs both ways, so a file stamped `/3` that carries `extras` is refused too (see Extra lattices below). (For what v3 changed and how the superseded majors are handled, see the collapsed section near the bottom.)
 
 **`pronto`** carries the raw Pronto hex code, and it is the entire payload. Deliberately, there are no decoded-protocol fields in the file: the importing HAIR install decodes every signal fresh through its own decoders, so a wig can never carry a stale or wrong identity, and it benefits from decoders that shipped after the wig was written. Codes must be valid learned-format Pronto (`0000` header, correct burst-pair length math); HAIR validates each one and rejects the file with a per-signal reason if any code is malformed. Stored codes end in a zero trailing gap by design, which keeps signal identity byte-stable; a copy ready to transmit or to paste into another tool comes from the HAIR panel, which serves every code it shows with a real terminator.
 
@@ -193,6 +193,63 @@ Some sources vary a dimension the climate block has no axis for. The clearest ca
 - **The version is a floor for this key.** A file carrying `extras` under a stamp below `hair-wig/4` is refused with a message naming the version it needs. The reason is the hash: a reader that predates the key keeps `extras` as an unknown-key passthrough and hashes the matrix without it, this one folds it in, and the same bytes would then produce two `cells_hash` values with a signature binding one of them. HAIR always stamps `/4` when it writes extras, so only a hand edit or a stale format line meets this refusal.
 
 A wig may carry a matrix, flat `signals`, or both. The flat signals alongside a matrix are the depth-0 extras (sleep timers, LED toggles, one-shot codes) that are buttons, not states.
+
+## Code matrix (hair-wig/6)
+
+A climate block may describe its lattice as a **code matrix** instead of listing every cell. Most AC remotes send the whole state in every press, so a lattice is the same few frames over and over with a handful of bytes swapped. A full lattice for a remote with half-degree steps, six fan speeds, six vane positions and a preset runs to thousands of cells and several megabytes. A code matrix for the same remote is a few kilobytes: the frames in transmit order, one **slot** per byte, and for each slot the value it takes for every setting that changes it. A code is built by walking the slots and picking each slot's value for the wanted state.
+
+```json
+{
+  "format": "hair-wig/6",
+  "name": "Panasonic AC",
+  "kind": "ac",
+  "climate": {
+    "code_matrix": {
+      "carrier_hz": 38000,
+      "bit_order": "lsb_first",
+      "timing": {"header_mark": 3500, "header_space": 1750, "bit_mark": 435,
+                 "zero_space": 435, "one_space": 1300, "frame_gap": 10000},
+      "axes": {"mode": ["cool", "dry", "fan_only"], "fan": ["auto", "low", "high"],
+               "swing": ["auto", "highest"], "temp": {"min": 16, "max": 30, "step": 0.5},
+               "preset": ["none", "nanoe_x"]},
+      "frames": [
+        ["02", "20", "E0", "04", "00", "00", "00", "06"],
+        ["02", "20", "E0", "04", "00",
+         {"or": [{"axis": "mode", "values": {"cool": "38", "dry": "28", "fan_only": "68"}},
+                 {"axis": "power", "values": {"on": "01", "off": "00"}}]},
+         {"axis": "temp", "values": {"16": "20", "16.5": "21", "...": "..."},
+          "by_mode": {"fan_only": "36"}},
+         "80",
+         {"or": [{"axis": "fan", "values": {"auto": "A0", "low": "30", "high": "70"}},
+                 {"axis": "swing", "values": {"auto": "0F", "highest": "01"}}]},
+         "00", "00", "0E", "E0", "00", "00", "89", "00",
+         {"axis": "preset", "values": {"none": "00", "nanoe_x": "04"}},
+         {"checksum": "sum8", "from": 0, "to": 17}]
+      ],
+      "off": {"mode": "cool", "fan": "auto", "swing": "highest", "temp": 24},
+      "witnesses": [{"state": {"mode": "cool", "fan": "auto", "swing": "highest",
+                               "temp": 24, "preset": "nanoe_x"},
+                     "pronto": "0000 006D 00DC 0000 ..."}]
+    }
+  }
+}
+```
+
+- **`timing`** gives the pulse-distance alphabet in microseconds: `bit_mark`, `zero_space`, `one_space` and `frame_gap` are required; `header_mark`/`header_space` (omit both for a frame without a header), `footer_mark` (default `bit_mark`) and `lead_out` (the space after the last frame, default `frame_gap`) are optional. `bit_order` is `lsb_first` (default) or `msb_first` within each byte. `carrier_hz` defaults to 38000.
+- **`axes`** declares the settings and their display order. `mode` is required; `fan`, `swing` and `preset` are lists of names; `temp` is `{"min", "max", "step"}`. `power` is implicit (`on`/`off`). The first `preset` value is the main lattice and every other value becomes an `extras` lattice on the `preset` axis.
+- **A slot** is a byte (`"3A"`, `"0x3A"` or an integer), a **part** reading one axis (`{"axis", "values"}`), an `{"or": [...]}` of parts and constants (for bytes that pack several settings, such as mode and power), or a checksum: `{"checksum": "sum8" | "xor8", "from", "to", "add"}` over earlier bytes of the same frame, modulo 256.
+- **`values`** must name every declared setting of its axis. Temperature keys are the temperatures as text (`"16.5"`).
+- **`by_mode`** gives the value a part takes in a mode that ignores its setting. An axis whose every part is fixed in a mode is **absent from that mode's cells**, the way a hand-written lattice leaves the temperature off fan-only cells.
+- **`off`** names the state power-off is built from (with `power` off); every axis defaults to its first value. A remote with no power bit gives `off_pronto`, a complete Pronto code, instead.
+- **`witnesses`** are captured codes from the real remote, each with the state it was captured in. The parser rebuilds each witness's state and **refuses the file** unless the built bits match the captured bits exactly, naming the first frame and byte that differ. Witnesses are what stop a layout that is wrong about a byte from being imported; a file should carry one for every setting it claims. The capture's final mark closes the code whatever space a receiver logged after it.
+
+**It expands on read.** The parser builds every cell once and hands everything downstream the ordinary lattice, so the comb, the fitting checklist, the climate entity and the send path see exactly the cells a hand-written matrix would give them. Transmit still replays stored codes: no transmit module imports the builder, and the builder imports nothing from HAIR (both pinned by test). The canonical cells form, and with it `cells_hash` and every claim, is the **expansion's**, so a code-matrix wig and its fully written twin hash identically.
+
+**It is written back only while it is true.** HAIR writes the code matrix, stamped `/6`, as long as the cells still hash to what the matrix built. Once a repair, a thinning or an edit changes any cell, the matrix no longer describes them and the full lattice is written instead, stamped with whatever that lattice needs (`/3`, or `/4` for extras). A device made from a code-matrix wig keeps its matrix file in the same compact form.
+
+- `code_matrix` cannot sit beside `cells`, `extras`, `off`, `on`, `min_temp`, `max_temp`, `precision`, `modes`, `fan_modes` or `swing_modes`: it derives all of them. `unit` may accompany it.
+- **The version is a floor for this key**, as for `extras`: a code matrix in a file stamped below `hair-wig/6` is refused with a message naming the version it needs, and a reader that knows only up to 5 refuses a `/6` file on the version.
+- Limits: 8 frames, 64 bytes per frame, 64 witnesses, 20,000 states.
 
 ## Radio signals (hair-wig/5)
 

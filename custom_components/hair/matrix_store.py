@@ -30,6 +30,7 @@ from pathlib import Path
 
 from .wig_format import (
     MAX_WIG_BYTES,
+    WIG_FORMAT_MAJOR_CODE_MATRIX,
     ClimateMatrix,
     _climate_out,
     _parse_climate,
@@ -189,7 +190,12 @@ def load_matrix(
         )
         return None
     errors: list[str] = []
-    matrix = _parse_climate(data.get("climate"), errors)
+    # Read at the newest wig major: a matrix file holds whatever climate
+    # block ``_climate_out`` wrote, including a hair-wig/6 code matrix,
+    # which keeps a device made from one a few kilobytes on disk.
+    matrix = _parse_climate(
+        data.get("climate"), errors, WIG_FORMAT_MAJOR_CODE_MATRIX
+    )
     if errors or matrix is None:
         _LOGGER.warning(
             "Matrix file %s failed validation: %s", path, "; ".join(errors)
